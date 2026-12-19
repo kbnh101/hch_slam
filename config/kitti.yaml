@@ -1,0 +1,163 @@
+# HCH-SLAM — KITTI raw 2011_09_30_drive_0028 (LIO-SAM style bag: /points_raw HDL-64E with ring,
+# no per-point time; /imu_raw OXTS 100 Hz in the OXTS IMU frame, x fwd / y left / z up).
+/**:
+  ros__parameters:
+    lidar_topic: /points_raw
+    imu_topic: /imu_raw
+    world_frame: map
+    body_frame: imu_link
+    lidar_frame: velodyne
+    result_dir: ""
+    save_on_exit: true
+    reliable_sensors: true      # eval player publishes reliable; set false for best-effort drivers
+    point_time_scale: 1.0       # seconds per unit of a per-point time field (1e-9 for ns)
+    publish_submap_every: 10
+    global_map_period: 2.0
+    global_map_voxel: 0.6
+    imu_wait_timeout: 1.0
+
+    # ------------------------------------------------------------------ implementations (core/factory.hpp)
+    # Each interface is built by name; register a new class in the matching Registry and select it here.
+    component.preprocessor: spinning_lidar        # IPointPreprocessor
+    component.submap: voxel_distribution          # ISubmap
+    component.residual: plane_distribution        # IResidualBuilder
+    component.keyframe_selector: motion           # IKeyframeSelector
+    component.odometry: tightly_coupled_lio       # IOdometry
+    component.backend: pose_graph                 # IBackend
+    component.window_refiner: btc_plane_ba        # IWindowRefiner (none = off)
+    component.loop_detector: btc                  # ILoopDetector (none = off)
+
+    # ------------------------------------------------------------------ point preprocessor
+    # Ring increases bottom -> top in this bag; ring 63 is a clamp bin (~4x the points), dropped.
+    preprocess.ring_min: 0
+    preprocess.ring_max: 62
+    preprocess.ring_stride: 1
+    preprocess.min_range: 3.0
+    preprocess.max_range: 80.0
+    preprocess.voxel_size: 0.5
+    # KITTI sweeps clockwise starting backwards; the header stamp is when the laser faces forward.
+    preprocess.restore_time: true
+    preprocess.clockwise: true
+    preprocess.start_azimuth_deg: 180.0
+    preprocess.scan_period: 0.1
+    preprocess.stamp_fraction: 0.5
+    # HDL-64E intrinsic elevation bias of KITTI raw (IMLS-SLAM / CT-ICP); measured here: +0.205 deg
+    # halves ATE and removes ~1.5 deg of pitch drift on the first 60 s.
+    preprocess.elevation_correction_deg: 0.205
+
+    # ------------------------------------------------------------------ IMU (OXTS RT3003)
+    imu.gyro_noise: 0.002
+    imu.accel_noise: 0.02
+    imu.gyro_bias_rw: 2.0e-5
+    imu.accel_bias_rw: 2.0e-4
+    imu.gravity: 9.80665
+
+    # T_imu_lidar = inverse of calib_imu_to_velo.txt (p_velo = R p_imu + T), row-major
+    extrinsic.R_imu_lidar: [ 9.9999760e-01, -7.8540270e-04,  2.0244060e-03,
+                             7.5530710e-04,  9.9988980e-01,  1.4824540e-02,
+                            -2.0358260e-03, -1.4822980e-02,  9.9988810e-01]
+    extrinsic.t_imu_lidar: [0.8105439, -0.3070544, 0.8027241]
+
+    # ------------------------------------------------------------------ voxel-distribution submap
+    map.voxel_size: 1.0
+    map.max_points_per_voxel: 50
+    map.min_points_per_voxel: 5
+    map.max_distance: 100.0
+    map.search_neighbors: 7
+
+    # ------------------------------------------------------------------ residuals / matching
+    match.max_outer_iterations: 5
+    match.max_solver_iterations: 5
+    match.max_correspondence_distance: 1.0
+    match.plane_eig_ratio: 0.1
+    match.plane_max_thickness: 0.1
+    match.sigma_plane: 0.05
+    match.sigma_dist_floor: 0.05
+    match.huber_delta: 3.0
+    match.lidar_info_scale: 0.1
+    match.converge_rot: 1.0e-4
+    match.converge_trans: 1.0e-3
+    match.min_correspondences: 100
+    match.min_eig_trans: 50.0
+    match.min_eig_rot: 50.0
+    match.threads: 4
+
+    # ------------------------------------------------------------------ estimator
+    estimator.init_with_imu_orientation: true
+    estimator.init_rot_sigma: 0.01
+    estimator.init_pos_sigma: 0.001
+    estimator.init_vel_sigma: 5.0
+    estimator.init_bg_sigma: 0.01
+    estimator.init_ba_sigma: 0.2
+    estimator.init_gravity_sigma: 0.02
+    estimator.gravity_rw: 1.0e-5
+    estimator.estimate_gravity: true
+    estimator.redeskew_iterations: 1
+    estimator.gravity_factor_sigma: 0.3     # accelerometer as gravity sensor (<= 0 disables)
+    estimator.gravity_factor_max_acc: 0.3
+    estimator.gravity_factor_max_gyro: 0.05
+
+    keyframe.distance: 3.0          # backend (BTC, BA window) tuned for ~3 m keyframes
+    keyframe.angle_deg: 11.5
+    keyframe.time: 10.0
+    keyframe.cloud_voxel: 0.4
+
+    # ------------------------------------------------------------------ backend correction -> frontend
+    # The local estimate never jumps; the published map <- local transform follows the backend.
+    estimator.correction_tau: 3.0       # [s], 0 = apply at once
+    estimator.correction_max_speed: 0.0 # [m/s] at the IMU, 0 = unlimited
+
+    # ------------------------------------------------------------------ ground-projected BTC
+    btc.patch_cell: 2.5
+    btc.patch_min_points: 7
+    btc.patch_min_mid_eig: 0.003
+    btc.patch_eig_ratio: 0.12
+    btc.ground_min_normal_z: 0.97
+    btc.ground_max_height: 0.2     # body (IMU) frame; KITTI ground is at about -0.9 m
+    btc.ground_radius: 16.0
+    btc.grid: 1.0
+    btc.height_resolution: 0.25
+    btc.min_bits: 3
+    btc.vertex_min_distance: 2.236
+    btc.max_vertices: 32
+    btc.side_min: 3.0
+    btc.side_max: 22.0
+    btc.side_min_gap: 0.3
+
+    # ------------------------------------------------------------------ loop closure
+    loop.enable: true
+    loop.min_index_gap: 40
+    loop.search_radius: 25.0
+    loop.side_tolerance: 0.85
+    loop.bit_similarity: 0.55
+    loop.min_votes: 3
+    loop.vertex_inlier_dist: 1.3
+    loop.prior_max_rot: 0.45
+    loop.prior_max_trans: 18.0
+    loop.max_offset: 14.0
+    loop.min_overlap: 0.36
+    loop.min_reverse_overlap: 0.3
+    loop.max_cycle_trans: 0.4
+    loop.max_cycle_rot: 0.025
+    loop.final_max_rot: 0.4
+    loop.sigma_trans: 0.25
+    loop.sigma_rot: 0.0286
+
+    # ------------------------------------------------------------------ backend
+    backend.enable: true
+    backend.correct_frontend: true
+    backend.lio_sigma_trans: 0.02
+    backend.lio_sigma_trans_per_m: 0.0
+    backend.lio_sigma_rot: 0.000667
+    backend.lio_sigma_rot_per_m: 0.0
+    backend.loop_huber: 4.0
+    backend.graph_iterations: 10
+    ba.enable: true
+    ba.window: 6
+    ba.every: 1
+    ba.iterations: 3
+    ba.support_radius: 3.0
+    ba.match_distance: 1.73
+    ba.normal_dot: 0.98
+    ba.max_plane_offset: 0.18
+    ba.min_observations: 3
