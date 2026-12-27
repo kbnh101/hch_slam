@@ -9,6 +9,7 @@
 
 #include "hch_slam/common/params.hpp"
 #include "hch_slam/frontend/imu_preintegration.hpp"
+#include "hch_slam/frontend/lio_optimizer.hpp"
 #include "hch_slam/interfaces/keyframe_selector.hpp"
 #include "hch_slam/interfaces/odometry.hpp"
 #include "hch_slam/interfaces/point_preprocessor.hpp"
@@ -29,10 +30,10 @@ struct LioComponents
 /**
  * IOdometry: tightly coupled LiDAR-inertial odometry.
  *
- * Per scan:  preprocess -> IMU preintegration (prediction) + deskew -> Ceres problem
- *   [joint state+gravity prior, IMU preintegration factor, gravity factor, aggregated LiDAR factor]
- *   -> re-associate / solve until converged -> matching quality -> marginalization (next prior)
- *   -> submap update -> keyframe.
+ * Per scan:  preprocess -> LioOptimizer (IMU prediction, deskew, Ceres problem, marginalization)
+ *            -> submap update -> keyframe.
+ *
+ * The Ceres problem is in lio_optimizer.cpp, its residuals / Jacobians in `hch_slam/factors/`.
  *
  * The estimate and the submap live in one continuous local frame that backend corrections never
  * touch. A correction only changes `map_from_local`, which the outputs (state, points) are moved
@@ -57,32 +58,23 @@ public:
     bool Initialized() const override { return initialized_; }
 
 private:
-    using Mat17 = Eigen::Matrix<double, 17, 17>;
-    struct FrameProblem;  // Ceres problem + parameter blocks of one scan (defined in the .cpp)
-
     std::deque<ImuSample> ImuSnapshot() const;
     bool Initialize(const Scan& scan, FrameResult& out);
     void ReceiveCorrection();
     void SmoothCorrection(double dt);
 
-    // ---- Process() stages
-    void PredictAndDeskew(const Scan& scan, FrameProblem& fp, FrontendTimings& tm) const;
-    void AddInertialFactors(FrameProblem& fp, FrameResult& out) const;
-    LidarLinearization Match(const Scan& scan, FrameProblem& fp, FrontendTimings& tm, FrameResult& out) const;
-    void EvaluateQuality(const LidarLinearization& lin, bool lidar_ok, FrameResult& out) const;
-    void Marginalize(FrameProblem& fp, FrameResult& out);
-    void CommitState(const FrameProblem& fp, double t_end);
+    // ---- Process() stages after the optimization
+    void CommitState(const ScanSolution& sol);
     void UpdateMap(const std::vector<Vec3>& body, bool lidar_ok, FrameResult& out);
-
-    std::vector<Vec3> Deskew(const Scan& scan, const std::vector<PropagatedPose>& seq) const;
     void HessianDiagonals(const LidarLinearization& lin, FrameResult& out) const;
-    void MaybeKeyframe(const std::vector<Vec3>& body, FrameResult& out);
+    void MaybeKeyframe(const Scan& scan, const std::vector<PropagatedPose>& seq, const std::vector<Vec3>& body,
+                       FrameResult& out);
 
     SystemParams params_;
     std::unique_ptr<IPointPreprocessor> preprocessor_;
     std::unique_ptr<ISubmap> map_;
-    std::unique_ptr<IResidualBuilder> residual_;
     std::unique_ptr<IKeyframeSelector> kf_selector_;
+    LioOptimizer optimizer_;
     Pose T_il_;  // LiDAR -> IMU
 
     mutable std::mutex imu_mutex_;
@@ -92,7 +84,6 @@ private:
     int frame_count_ = 0;
     NavState state_;
     Vec3 gravity_;
-    Mat17 prior_sqrt_info_ = Mat17::Identity();  // joint [state(15), gravity tangent(2)]
 
     // backend correction bookkeeping
     Pose map_from_local_;                 // smoothed, applied to the outputs

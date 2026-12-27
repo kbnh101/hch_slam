@@ -29,7 +29,7 @@ Scan SpinningLidarPreprocessor::Process(const RawScan& raw) const
     cells.reserve(raw.points.size() / 4 + 16);
     std::vector<Point> kept;
 
-    std::size_t filtered = 0;
+    scan.filtered.reserve(raw.points.size());
     for (const RawPoint& rp : raw.points)
     {
         if (!std::isfinite(rp.x) || !std::isfinite(rp.y) || !std::isfinite(rp.z))
@@ -65,8 +65,8 @@ Scan SpinningLidarPreprocessor::Process(const RawScan& raw) const
                 t = raw.stamp + (s - params_.stamp_fraction) * params_.scan_period;
             }
         }
-        ++filtered;
-        Point pt{p, t, rp.intensity};
+        const Point pt{p, t, rp.intensity};
+        scan.filtered.push_back(pt);
         if (inv_voxel <= 0.0)
         {
             kept.push_back(pt);
@@ -82,7 +82,7 @@ Scan SpinningLidarPreprocessor::Process(const RawScan& raw) const
         else if (d2 < it->second.dist2)
             it->second = Cell{pt, d2};
     }
-    scan.n_filtered = filtered;
+    scan.n_filtered = scan.filtered.size();
     if (inv_voxel > 0.0)
     {
         kept.reserve(cells.size());

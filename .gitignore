@@ -1,3 +1,6 @@
 .vscode/browse.vc.db
 .vscode/
 results/
+data/*
+!data/README.md
+__pycache__/

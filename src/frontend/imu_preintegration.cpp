@@ -180,4 +180,18 @@ Pose InterpolatePose(const std::vector<PropagatedPose>& seq, double t)
     return Pose(a.q.slerp(s, b.q), (1.0 - s) * a.p + s * b.p);
 }
 
+std::vector<Vec3> DeskewPoints(const std::vector<Point>& points, const std::vector<PropagatedPose>& seq,
+                               const Pose& T_il)
+{
+    std::vector<Vec3> out;
+    out.reserve(points.size());
+    const Pose T_end_inv = Pose(seq.back().q, seq.back().p).Inverse();
+    for (const Point& pt : points)
+    {
+        const Pose T_t = InterpolatePose(seq, pt.t);
+        out.push_back(T_end_inv * (T_t * (T_il * pt.p)));
+    }
+    return out;
+}
+
 }  // namespace hch

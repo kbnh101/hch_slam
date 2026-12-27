@@ -43,10 +43,12 @@ include/hch_slam/
     odometry.hpp            IOdometry            window_refiner.hpp   IWindowRefiner
     backend.hpp             IBackend             loop_detector.hpp    ILoopDetector
   frontend/     implementations: SpinningLidarPreprocessor, VoxelDistributionMap,
-                PlaneDistributionResidualBuilder, MotionKeyframeSelector, LioEstimator (+ IMU preintegration)
+                PlaneDistributionResidualBuilder, MotionKeyframeSelector,
+                LioEstimator (pipeline), LioOptimizer (Ceres problem), IMU preintegration
+  factors/      every residual + hand-derived Jacobian, one file each (see below)
   backend/      implementations: PoseGraphBackend, BtcPlaneBundleAdjuster, BtcLoopDetector (+ BTC)
   core/         registry.hpp (name -> creator), factory.hpp (Create*), slam_system.hpp (wiring)
-  common/       math, types, params, Ceres factors, data types shared across interfaces
+  common/       math, types, params, data types shared across interfaces
 src/ros/        ROS 2 adapter only (hch_node.cpp, ros_params.cpp)
 ```
 
@@ -60,23 +62,42 @@ ResidualRegistry::Instance().Register("my_residual",
 // config:  component.residual: my_residual
 ```
 
+## Where is which residual?
+
+All Ceres cost functions derive from `ceres::SizedCostFunction` and compute the residual and the Jacobians by hand in `Evaluate()` (no autodiff). The formulas are in the comment on top of each file.
+
+| residual | file in `include/hch_slam/factors/` | added to Ceres in |
+|---|---|---|
+| marginalization prior (state i, gravity) | `prior_factor.hpp` | `LioOptimizer::AddPriorFactor` |
+| IMU preintegration (i -> j) | `imu_factor.hpp` | `LioOptimizer::AddImuFactor` |
+| accelerometer gravity | `gravity_factor.hpp` | `LioOptimizer::AddGravityFactor` |
+| LiDAR, one point: point-to-plane / point-to-distribution | `point_residuals.hpp` | summed to H, g in `PlaneDistributionResidualBuilder::Build` |
+| LiDAR, whole scan (H, g as one 6-D residual) | `lidar_factor.hpp` | `LioOptimizer::ReplaceLidarFactor` |
+| pose graph edge (LIO, loop) | `relative_pose_factor.hpp` | `PoseGraphBackend::OptimizeGraph` |
+| window BA: LIO edge, plane patch | `window_ba_factors.hpp` | `BtcPlaneBundleAdjuster::Refine` |
+
+`manifolds.hpp` holds the parameter layout, the SO(3) and gravity manifolds, and the rule that maps a tangent Jacobian to the one Ceres expects. `test/test_factors.cpp` checks every Jacobian against finite differences; add a case there when you add or change a factor.
+
+Frontend reading order: `LioEstimator::Process` (one scan, top level) -> `LioOptimizer::Optimize` (problem of one scan) -> the factor files.
+
 ## Build / run
 
 ```bash
 cd ~/slam/lidar && source /opt/ros/humble/setup.bash
-colcon build --packages-select hch_slam --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
+colcon build --symlink-install --packages-select hch_slam --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
 source install/setup.bash
-./build/hch_slam/test_hch_core                     # unit tests (10)
+./build/hch_slam/test_hch_core                     # unit tests (18, incl. every factor Jacobian)
 
-# bag: data/2011_09_30_drive_0028.bag -> data/kitti_0028_ros2 (rosbags-convert, already done)
-cd src/lidar-inertial-odometer
-python3 hch_slam/scripts/eval_online.py --out hch_slam/results/run1          # RViz + max-speed playback
-python3 hch_slam/scripts/eval_online.py --no-rviz --duration 60 --set ba.enable=false
-python3 hch_slam/scripts/result_viewer.py hch_slam/results/run1               # analysis GUI (5 tabs)
-python3 hch_slam/scripts/sweep.py --duration 60 --jobs 3 --variant a --variant b:key=value,key=value
+# data layout: data/README.md (bags are not in git)
+ros2 run hch_slam eval_online.py --bag src/hch_slam/data/kitti/2011_09_30_drive_0028/ros2 --result src/hch_slam/results/run1
+ros2 run hch_slam eval_online.py --result results/run2 --rate 1.0                # bag speed (default bag)
+ros2 run hch_slam eval_online.py --no-rviz --duration 60 --set ba.enable=false
+ros2 run hch_slam result_viewer.py src/hch_slam/results/run1                     # analysis GUI (5 tabs)
+python3 src/hch_slam/scripts/sweep.py --duration 60 --jobs 3 --variant a --variant b:key=value,key=value
 ```
 
-* `eval_online.py` launches the node and RViz. RViz shows point-to-plane points in green and point-to-distribution points in red, plus the global map, the keyframe graph (LIO and loop edges) and the odometry and SLAM paths. It then replays the bag as fast as the frontend answers, calls `~/save_results`, builds the OXTS SE(3) ground truth (cached as `data/kitti_0028_ros2_gt.tum`), and writes `metrics.json`. The metrics are ATE (SE(3) Umeyama), RPE at Δ = 1 s, KITTI segment error, and alignment-free tilt error. For a full drive it also evaluates frames 1100–5170 against KITTI odometry sequence 08 (`--kitti08`, default `data/prism_reference/08.txt`; cached as `data/kitti_0028_ros2_kitti08.tum`).
+* `eval_online.py` launches the node and RViz, waits until RViz subscribes, then replays the bag as fast as the frontend answers (`--rate R`: R x bag speed), so the mapping is drawn live. RViz has two groups. Frontend (`~/frontend/*`): plane points in blue, non-plane (point-to-distribution) points in yellow, the submap in sky blue, and the odometry path. Backend (`~/backend/*`): pose-graph nodes (magenta), LIO edges (green) and loop edges (red), the global map, and the SLAM path. After playback it calls `~/save_results`, builds the OXTS SE(3) ground truth (cached next to the bag as `<bag>_gt.tum`), and writes `metrics.json`; RViz then stays open until its window is closed or Ctrl+C (`--no-hold` to exit at once). The metrics are ATE (SE(3) Umeyama), RPE at Δ = 1 s, KITTI segment error, and alignment-free tilt error. For the full default 0028 drive it also evaluates frames 1100–5170 against KITTI odometry sequence 08 (`--kitti08`, default `data/kitti/poses/08.txt`; cached as `<bag>_kitti08.tum`).
+* The global map is built from the full-density keyframe scans (after the ring / range filter, elevation correction and deskew), not from the downsampled odometry points. `global_map_voxel` [m] is its only downsample and does not affect odometry, BTC or BA.
 * `result_viewer.py` (written by Codex) has 5 tabs, each split into left and right panels:
   1. xy-error top view and Hessian time series (p2d, p2pl, all; roll/pitch/yaw/fwd/lat/up)
   2. z-error top view, correspondence counts and α

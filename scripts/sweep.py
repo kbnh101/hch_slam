@@ -14,7 +14,7 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-REPO = os.path.abspath(os.path.join(HERE, '..', '..'))
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))  # hch_slam source
 
 
 def main():
@@ -23,7 +23,8 @@ def main():
     ap.add_argument('--duration', type=float, default=0.0)
     ap.add_argument('--start', type=float, default=0.0)
     ap.add_argument('--jobs', type=int, default=3)
-    ap.add_argument('--root', default=os.path.join(REPO, 'hch_slam', 'results', 'sweep'))
+    ap.add_argument('--root', default=os.path.join(ROOT, 'results', 'sweep'))
+    ap.add_argument('--bag', default=None, help='rosbag2 directory (default: eval_online.py default)')
     ap.add_argument('--traj', default='slam')
     a = ap.parse_args()
     todo = []
@@ -38,6 +39,8 @@ def main():
             out = os.path.join(a.root, name)
             cmd = [sys.executable, os.path.join(HERE, 'eval_online.py'), '--no-rviz', '--out', out,
                    '--duration', str(a.duration), '--start', str(a.start)]
+            if a.bag:
+                cmd += ['--bag', a.bag]
             for s in sets:
                 cmd += ['--set', s]
             env = dict(os.environ, ROS_DOMAIN_ID=str(domain))

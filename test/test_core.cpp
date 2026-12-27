@@ -4,7 +4,8 @@
 
 #include "hch_slam/backend/btc.hpp"
 #include "hch_slam/backend/btc_loop_detector.hpp"
-#include "hch_slam/common/factors.hpp"
+#include "hch_slam/factors/imu_factor.hpp"
+#include "hch_slam/factors/lidar_factor.hpp"
 #include "hch_slam/frontend/imu_preintegration.hpp"
 #include "hch_slam/frontend/plane_distribution_residual.hpp"
 #include "hch_slam/frontend/voxel_map.hpp"
@@ -44,7 +45,7 @@ std::vector<Vec3> MakeScene(std::mt19937& rng, double noise = 0.01, double step 
 
 TEST(Manifold, SO3PlusMinus)
 {
-    SO3LeftFunctor f;
+    SO3LeftManifold f;
     const Quat q = ExpQuat(Vec3(0.3, -0.2, 1.0));
     const Vec3 d(0.05, 0.02, -0.03);
     double x[4] = {q.x(), q.y(), q.z(), q.w()}, y[4], back[3];
@@ -57,7 +58,7 @@ TEST(Manifold, SO3PlusMinus)
 
 TEST(Manifold, S2PlusMinus)
 {
-    S2Functor f;
+    S2Manifold f;
     const Vec3 g = Vec3(0.1, -0.2, -9.7).normalized() * 9.80665;
     const double d[2] = {0.03, -0.01};
     double y[3], back[2];
@@ -96,7 +97,8 @@ TEST(Imu, PreintegrationMatchesStrapdownAndFactorIsZero)
     double qj[4] = {s1.q.x(), s1.q.y(), s1.q.z(), s1.q.w()}, pj[3] = {s1.p.x(), s1.p.y(), s1.p.z()};
     double sbj[9] = {s1.v.x(), s1.v.y(), s1.v.z(), s0.bg.x(), s0.bg.y(), s0.bg.z(), s0.ba.x(), s0.ba.y(), s0.ba.z()};
     double gg[3] = {g.x(), g.y(), g.z()}, r[15];
-    fac(qi, pi, sbi, qj, pj, sbj, gg, r);
+    const double* blocks[7] = {qi, pi, sbi, qj, pj, sbj, gg};
+    fac.Evaluate(blocks, r, nullptr);
     EXPECT_LT((Eigen::Map<Eigen::Matrix<double, 15, 1>>(r).norm()), 1e-9);
 
     // Change the bias: corrected deltas must match a full re-integration to first order.
@@ -110,14 +112,14 @@ TEST(Imu, PreintegrationMatchesStrapdownAndFactorIsZero)
     EXPECT_GT(pre.cov.diagonal().minCoeff(), 0.0);
 }
 
-TEST(Lidar, AggregateFactorReproducesQuadraticModel)
+TEST(Lidar, FactorReproducesQuadraticModel)
 {
     std::mt19937 rng(1);
     Mat6 A = Mat6::Random();
     const Mat6 H = A * A.transpose() + Mat6::Identity();
     const Vec6 gvec = Vec6::Random();
     const Pose lin(ExpQuat(Vec3(0.1, 0.2, -0.3)), Vec3(1, 2, 3));
-    std::unique_ptr<ceres::CostFunction> cf(LidarAggregateFactor::Create(lin, H, gvec, 0.0));
+    std::unique_ptr<ceres::CostFunction> cf(LidarFactor::Create(lin, H, gvec, 0.0));
     ASSERT_TRUE(cf);
     auto cost = [&](const Vec6& d) {
         const Quat q = ExpQuat(d.head<3>()) * lin.q;

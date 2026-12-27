@@ -89,7 +89,7 @@ struct KeyframeParams
     double distance = 3.0;        // new keyframe after this translation [m]
     double angle_deg = 11.5;      // ... or this rotation [deg]
     double time = 10.0;           // ... or this long [s]
-    double cloud_voxel = 0.4;     // keyframe cloud downsample (BTC, maps)
+    double cloud_voxel = 0.4;     // keyframe cloud downsample (BTC, BA)
 };
 
 /// Ground-projected BTC descriptor of one keyframe cloud (body frame, z up).

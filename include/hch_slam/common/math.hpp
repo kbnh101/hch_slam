@@ -1,5 +1,4 @@
-// HCH-SLAM: SO(3) / SE(3) helpers. Double versions for the estimator, templated versions for
-// Ceres AutoDiff. Convention everywhere: rotations are perturbed on the LEFT (world side),
+// HCH-SLAM: SO(3) / SE(3) helpers. Convention everywhere: rotations are perturbed on the LEFT (world side),
 //   R = Exp(dphi) * R0,  p = p0 + dp,
 // so a 6-D pose increment is [dphi; dp] expressed in the world frame.
 #pragma once
@@ -74,45 +73,20 @@ inline Mat3 RightJacobianSO3(const Vec3& w)
            (theta - std::sin(theta)) / (theta * theta * theta) * W * W;
 }
 
-// ---------------------------------------------------------------------------------- templated
-template <typename T>
-using TVec3 = Eigen::Matrix<T, 3, 1>;
-template <typename T>
-using TQuat = Eigen::Quaternion<T>;
-
-template <typename T>
-TQuat<T> TExpQuat(const TVec3<T>& w)
+/// Inverse right Jacobian: Log(Exp(w) Exp(d)) ~= w + Jr^-1(w) d
+inline Mat3 RightJacobianInverseSO3(const Vec3& w)
 {
-    using std::cos;
-    using std::sin;
-    using std::sqrt;
-    const T theta2 = w.squaredNorm();
-    if (theta2 > T(1e-24))
-    {
-        const T theta = sqrt(theta2);
-        const T h = T(0.5) * theta;
-        const T k = sin(h) / theta;
-        return TQuat<T>(cos(h), k * w.x(), k * w.y(), k * w.z());
-    }
-    return TQuat<T>(T(1.0), T(0.5) * w.x(), T(0.5) * w.y(), T(0.5) * w.z());
+    const double theta = w.norm();
+    const double h = 0.5 * theta;
+    const double k = theta < 1e-4 ? 1.0 / 12.0 : (1.0 - h / std::tan(h)) / (theta * theta);
+    const Mat3 W = Skew(w);
+    return Mat3::Identity() + 0.5 * W + k * W * W;
 }
 
-/// Log of a unit quaternion (rotation vector), shortest path.
-template <typename T>
-TVec3<T> TLogQuat(const TQuat<T>& qin)
+/// Inverse left Jacobian: Log(Exp(d) Exp(w)) ~= w + Jl^-1(w) d
+inline Mat3 LeftJacobianInverseSO3(const Vec3& w)
 {
-    using std::atan2;
-    using std::sqrt;
-    TQuat<T> q = qin;
-    if (q.w() < T(0.0))
-        q.coeffs() = -q.coeffs();
-    const T n2 = q.vec().squaredNorm();
-    if (n2 > T(1e-24))
-    {
-        const T n = sqrt(n2);
-        return (T(2.0) * atan2(n, q.w()) / n) * q.vec();
-    }
-    return (T(2.0) / q.w()) * q.vec();
+    return RightJacobianInverseSO3(-w);
 }
 
 }  // namespace hch

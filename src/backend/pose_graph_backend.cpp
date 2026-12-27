@@ -6,7 +6,7 @@
 #include <chrono>
 #include <sstream>
 
-#include "hch_slam/common/factors.hpp"
+#include "hch_slam/factors/relative_pose_factor.hpp"
 
 namespace hch
 {
@@ -291,7 +291,7 @@ void PoseGraphBackend::OptimizeGraph()
         auto& a = x[index_.at(e.i)];
         auto& b = x[index_.at(e.j)];
         ceres::LossFunction* loss = e.loop ? new ceres::HuberLoss(params_.backend.loop_huber) : nullptr;
-        problem.AddResidualBlock(RelativePoseFactor::Create(e.meas, e.sqrt_info), loss, a.data(), a.data() + 4, b.data(),
+        problem.AddResidualBlock(new RelativePoseFactor(e.meas, e.sqrt_info), loss, a.data(), a.data() + 4, b.data(),
                                  b.data() + 4);
     }
     ceres::Solver::Options opt;

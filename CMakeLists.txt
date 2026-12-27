@@ -24,6 +24,7 @@ find_package(Threads REQUIRED)
 
 # ROS-free core: frontend (LIO) + backend (pose graph, BTC, plane BA)
 # include/hch_slam/interfaces : abstract interfaces (I*)
+# include/hch_slam/factors    : Ceres residuals with hand-derived Jacobians (header-only)
 # src/frontend, src/backend       : implementations
 # src/core                        : factory (name -> implementation) and SlamSystem (wiring)
 add_library(hch_core SHARED
@@ -32,6 +33,7 @@ add_library(hch_core SHARED
   src/frontend/imu_preintegration.cpp
   src/frontend/voxel_map.cpp
   src/frontend/plane_distribution_residual.cpp
+  src/frontend/lio_optimizer.cpp
   src/frontend/lio_estimator.cpp
   src/backend/btc.cpp
   src/backend/btc_plane_ba.cpp
@@ -57,7 +59,7 @@ install(PROGRAMS scripts/eval_online.py scripts/result_viewer.py scripts/hch_eva
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
-  ament_add_gtest(test_hch_core test/test_core.cpp)
+  ament_add_gtest(test_hch_core test/test_core.cpp test/test_factors.cpp)
   if(TARGET test_hch_core)
     target_link_libraries(test_hch_core hch_core)
   endif()

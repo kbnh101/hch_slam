@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <thread>
 
+#include "hch_slam/factors/point_residuals.hpp"
+
 namespace hch
 {
 namespace
@@ -44,8 +46,6 @@ LidarLinearization PlaneDistributionResidualBuilder::Build(const std::vector<Vec
         Accumulator& a = acc[tid];
         const std::size_t n = body_points.size();
         const std::size_t begin = n * tid / threads, end = n * (tid + 1) / threads;
-        Eigen::Matrix<double, 3, 6> G;
-        G.rightCols<3>().setIdentity();
         for (std::size_t i = begin; i < end; ++i)
         {
             const Vec3 rx = R * body_points[i];
@@ -56,28 +56,26 @@ LidarLinearization PlaneDistributionResidualBuilder::Build(const std::vector<Vec
                 ++a.n_none;
                 continue;
             }
-            G.leftCols<3>() = -Skew(rx);
-            const Vec3 d = y - v->mean;
+            const Eigen::Matrix<double, 3, 6> G = PointJacobian(rx);
             if (v->is_plane)
             {
-                const double e = v->normal.dot(d) * inv_sigma_pl;
-                const Eigen::Matrix<double, 1, 6> J = v->normal.transpose() * G * inv_sigma_pl;
-                const double w = HuberWeight(std::abs(e), hd);
-                a.H_pl.noalias() += w * J.transpose() * J;
-                a.g_pl.noalias() += w * J.transpose() * e;
-                a.c_pl += HuberCost(std::abs(e), hd);
+                const PointToPlaneResidual res(y, G, *v, inv_sigma_pl);
+                const double r = std::abs(res.e);
+                const double w = HuberWeight(r, hd);
+                a.H_pl.noalias() += w * res.J.transpose() * res.J;
+                a.g_pl.noalias() += w * res.J.transpose() * res.e;
+                a.c_pl += HuberCost(r, hd);
                 ++a.n_pl;
                 if (keep_labels)
                     out.labels[i] = Correspondence::kPlane;
             }
             else
             {
-                const Vec3 e = v->whitening * d;
-                const Eigen::Matrix<double, 3, 6> J = v->whitening * G;
-                const double r = e.norm();
+                const PointToDistributionResidual res(y, G, *v);
+                const double r = res.e.norm();
                 const double w = HuberWeight(r, hd);
-                a.H_pd.noalias() += w * J.transpose() * J;
-                a.g_pd.noalias() += w * J.transpose() * e;
+                a.H_pd.noalias() += w * res.J.transpose() * res.J;
+                a.g_pd.noalias() += w * res.J.transpose() * res.e;
                 a.c_pd += HuberCost(r, hd);
                 ++a.n_pd;
                 if (keep_labels)

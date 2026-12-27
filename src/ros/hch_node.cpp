@@ -17,9 +17,11 @@
 #include <sensor_msgs/msg/imu.hpp>
 #include <sensor_msgs/msg/point_cloud2.hpp>
 #include <sstream>
+#include <stdexcept>
 #include <std_msgs/msg/float64_multi_array.hpp>
 #include <std_srvs/srv/trigger.hpp>
 #include <thread>
+#include <unordered_map>
 #include <visualization_msgs/msg/marker_array.hpp>
 
 #include "ros_params.hpp"
@@ -130,13 +132,16 @@ public:
 
         const auto latched = rclcpp::QoS(1).reliable().transient_local();
         odom_pub_ = create_publisher<nav_msgs::msg::Odometry>("~/odometry", 100);
-        path_pub_ = create_publisher<nav_msgs::msg::Path>("~/path_odom", latched);
-        slam_path_pub_ = create_publisher<nav_msgs::msg::Path>("~/path_slam", latched);
-        plane_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>("~/cloud_plane", 5);
-        dist_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>("~/cloud_distribution", 5);
-        submap_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>("~/submap", latched);
-        global_map_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>("~/global_map", latched);
-        graph_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>("~/graph", latched);
+        // frontend (LIO): current scan split by correspondence type, local submap, odometry path
+        path_pub_ = create_publisher<nav_msgs::msg::Path>("~/frontend/path_odom", latched);
+        plane_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>("~/frontend/cloud_plane", 5);
+        dist_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>("~/frontend/cloud_non_plane", 5);
+        submap_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>("~/frontend/submap", latched);
+        // backend: pose graph (nodes / edges), global map, SLAM path
+        slam_path_pub_ = create_publisher<nav_msgs::msg::Path>("~/backend/path_slam", latched);
+        global_map_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>("~/backend/global_map", latched);
+        graph_nodes_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>("~/backend/graph_nodes", latched);
+        graph_edges_pub_ = create_publisher<visualization_msgs::msg::MarkerArray>("~/backend/graph_edges", latched);
         stats_pub_ = create_publisher<std_msgs::msg::Float64MultiArray>("~/frame_stats", 100);
         tf_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
         static_tf_ = std::make_unique<tf2_ros::StaticTransformBroadcaster>(*this);
@@ -191,6 +196,8 @@ private:
         P("publish_submap_every", submap_every_);
         P("global_map_period", global_map_period_);
         P("global_map_voxel", global_map_voxel_);
+        if (!(global_map_voxel_ > 0.0))
+            throw std::invalid_argument("global_map_voxel must be > 0");
         P("imu_wait_timeout", imu_wait_timeout_);
 
         params_ = DeclareSystemParams(*this);
@@ -341,7 +348,15 @@ private:
     void HandleResult(FrameResult& res)
     {
         if (res.keyframe)
+        {
             last_kf_id_ = res.keyframe->id;
+            if (params_.backend_enable)
+            {
+                std::lock_guard<std::mutex> lock(dense_mutex_);
+                dense_queue_.emplace_back(res.keyframe->id, std::move(res.keyframe_dense));
+            }
+            res.keyframe_dense.reset();
+        }
         const double t = res.state.t;
         const Pose T(res.state.q, res.state.p);
 
@@ -370,7 +385,7 @@ private:
         if (res.frame % 10 == 0)
             path_pub_->publish(path_);
 
-        // current scan split into plane / distribution correspondences
+        // current scan split into plane / non-plane (point-to-distribution) correspondences
         if (plane_pub_->get_subscription_count() + dist_pub_->get_subscription_count() > 0)
         {
             std::vector<Vec3f> pl, pd;
@@ -418,16 +433,60 @@ private:
     }
 
     // ------------------------------------------------------------------------------ visualization thread
+    using VoxelCloud = std::unordered_map<VoxelKey, Vec3f, VoxelKeyHash>;
+
+    /// Moves the queued full-density keyframe clouds into `clouds`, downsampled by `global_map_voxel`.
+    void TakeKeyframeClouds(std::unordered_map<int, std::vector<Vec3f>>& clouds)
+    {
+        std::vector<std::pair<int, std::shared_ptr<const std::vector<Vec3f>>>> queue;
+        {
+            std::lock_guard<std::mutex> lock(dense_mutex_);
+            queue.swap(dense_queue_);
+        }
+        const double inv = 1.0 / global_map_voxel_;
+        for (auto& [id, dense] : queue)
+        {
+            VoxelCloud cells;
+            for (const Vec3f& p : *dense)
+                cells.emplace(ToKey(p.cast<double>(), inv), p);
+            std::vector<Vec3f>& out = clouds[id];
+            out.reserve(cells.size());
+            for (const auto& kv : cells)
+                out.push_back(kv.second);
+            dense.reset();
+        }
+    }
+
     void VizLoop()
     {
-        int last_version = -1;
-        std::size_t last_nodes = 0;
-        std::unordered_map<VoxelKey, Vec3f, VoxelKeyHash> global;
+        // Global map = settled part (keyframes the window BA no longer moves, inserted once) + tail
+        // (newest keyframes, redone every time). Only a loop closure rebuilds the settled part.
+        std::unordered_map<int, std::vector<Vec3f>> clouds;  // keyframe id -> body frame, downsampled
+        VoxelCloud settled;
+        std::vector<Pose> settled_poses;  // poses used in `settled`, by node index
+        const std::size_t tail_size = static_cast<std::size_t>(std::max(1, params_.backend.ba_window));
+        const double inv = 1.0 / global_map_voxel_;
+        auto insert = [&](const std::vector<Vec3f>& cloud, const Pose& T, VoxelCloud& into) {
+            const Eigen::Matrix3f R = T.q.toRotationMatrix().cast<float>();
+            const Vec3f t = T.p.cast<float>();
+            for (const Vec3f& p : cloud)
+            {
+                const Vec3f w = R * p + t;
+                into.emplace(ToKey(w.cast<double>(), inv), w);
+            }
+        };
+        auto moved = [](const Pose& a, const Pose& b) {
+            const Pose d = a.Inverse() * b;
+            return d.p.norm() > 0.01 || LogQuat(d.q).norm() > 1e-3;
+        };
         auto next = std::chrono::steady_clock::now();
         while (running_)
         {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            if (std::chrono::steady_clock::now() < next || !params_.backend_enable)
+            if (!params_.backend_enable)
+                continue;
+            TakeKeyframeClouds(clouds);
+            if (std::chrono::steady_clock::now() < next)
                 continue;
             next = std::chrono::steady_clock::now() + std::chrono::milliseconds(static_cast<int>(global_map_period_ * 1000));
             const GraphSnapshot g = system_->Backend().Snapshot();
@@ -436,41 +495,47 @@ private:
             PublishGraph(g);
             if (global_map_pub_->get_subscription_count() == 0)
                 continue;
-            if (g.version != last_version)
-            {
-                global.clear();
-                last_nodes = 0;
-                last_version = g.version;
-            }
-            const auto kfs = system_->Backend().Keyframes();
-            const double inv = 1.0 / global_map_voxel_;
-            for (std::size_t k = last_nodes; k < g.ids.size() && k < kfs.size(); ++k)
-            {
-                const Eigen::Matrix3f R = g.poses[k].q.toRotationMatrix().cast<float>();
-                const Vec3f tr = g.poses[k].p.cast<float>();
-                const auto& cloud = *kfs[k].cloud;
-                for (std::size_t i = 0; i < cloud.size(); i += 2)
+
+            // a node can reach the graph just before its cloud reaches this thread
+            std::size_t n = 0;
+            while (n < g.ids.size() && clouds.count(g.ids[n]))
+                ++n;
+            for (std::size_t k = 0; k < settled_poses.size(); ++k)
+                if (moved(settled_poses[k], g.poses[k]))
                 {
-                    const Vec3f w = R * cloud[i] + tr;
-                    global.emplace(ToKey(w.cast<double>(), inv), w);
+                    settled.clear();
+                    settled_poses.clear();
+                    break;
                 }
+            const std::size_t n_settled = std::max(settled_poses.size(), n > tail_size ? n - tail_size : 0);
+            for (std::size_t k = settled_poses.size(); k < n_settled; ++k)
+            {
+                insert(clouds.at(g.ids[k]), g.poses[k], settled);
+                settled_poses.push_back(g.poses[k]);
             }
-            last_nodes = std::min(g.ids.size(), kfs.size());
+            VoxelCloud tail;
+            for (std::size_t k = n_settled; k < n; ++k)
+                insert(clouds.at(g.ids[k]), g.poses[k], tail);
+
             std::vector<Vec3f> pts;
             std::vector<float> inten;
-            pts.reserve(global.size());
-            for (auto& kv : global)
-            {
-                pts.push_back(kv.second);
-                inten.push_back(kv.second.z());
-            }
+            pts.reserve(settled.size() + tail.size());
+            inten.reserve(settled.size() + tail.size());
+            auto add = [&](const Vec3f& p) {
+                pts.push_back(p);
+                inten.push_back(p.z());
+            };
+            for (const auto& kv : settled)
+                add(kv.second);
+            for (const auto& kv : tail)
+                if (!settled.count(kv.first))
+                    add(kv.second);
             global_map_pub_->publish(MakeCloud(pts, inten, world_frame_, g.stamps.back()));
         }
     }
 
     void PublishGraph(const GraphSnapshot& g)
     {
-        visualization_msgs::msg::MarkerArray arr;
         std::unordered_map<int, int> idx;
         for (std::size_t k = 0; k < g.ids.size(); ++k)
             idx[g.ids[k]] = static_cast<int>(k);
@@ -492,12 +557,12 @@ private:
         };
         auto nodes = base(0, "keyframes", visualization_msgs::msg::Marker::SPHERE_LIST);
         nodes.scale.x = nodes.scale.y = nodes.scale.z = 0.6;
-        nodes.color.r = 0.2f, nodes.color.g = 0.6f, nodes.color.b = 1.0f, nodes.color.a = 1.0f;
+        nodes.color.r = 1.0f, nodes.color.g = 0.2f, nodes.color.b = 0.8f, nodes.color.a = 1.0f;  // magenta
         for (const auto& T : g.poses)
             nodes.points.push_back(pt(T));
         auto lio = base(1, "lio_edges", visualization_msgs::msg::Marker::LINE_LIST);
         lio.scale.x = 0.15;
-        lio.color.g = 0.9f, lio.color.a = 0.8f;
+        lio.color.r = 0.2f, lio.color.g = 0.9f, lio.color.b = 0.2f, lio.color.a = 0.8f;  // green
         for (const auto& e : g.lio_edges)
         {
             lio.points.push_back(pt(g.poses[idx[e.first]]));
@@ -505,7 +570,7 @@ private:
         }
         auto loops = base(2, "loop_edges", visualization_msgs::msg::Marker::LINE_LIST);
         loops.scale.x = 0.4;
-        loops.color.r = 1.0f, loops.color.g = 0.2f, loops.color.a = 1.0f;
+        loops.color.r = 1.0f, loops.color.g = 0.15f, loops.color.b = 0.15f, loops.color.a = 1.0f;  // red
         for (const auto& e : g.loop_edges)
         {
             loops.points.push_back(pt(g.poses[idx[e.first]]));
@@ -513,8 +578,11 @@ private:
         }
         if (loops.points.empty())
             loops.action = visualization_msgs::msg::Marker::DELETE;
-        arr.markers = {nodes, lio, loops};
-        graph_pub_->publish(arr);
+        visualization_msgs::msg::MarkerArray node_arr, edge_arr;
+        node_arr.markers = {nodes};
+        edge_arr.markers = {lio, loops};
+        graph_nodes_pub_->publish(node_arr);
+        graph_edges_pub_->publish(edge_arr);
 
         nav_msgs::msg::Path path;
         path.header.frame_id = world_frame_;
@@ -652,7 +720,7 @@ private:
     double point_time_scale_ = 1.0;
     int submap_every_ = 10;
     double global_map_period_ = 2.0;
-    double global_map_voxel_ = 0.6;
+    double global_map_voxel_ = 0.3;
     double imu_wait_timeout_ = 1.0;
 
     std::unique_ptr<SlamSystem> system_;
@@ -662,7 +730,7 @@ private:
     rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
     rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr path_pub_, slam_path_pub_;
     rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr plane_pub_, dist_pub_, submap_pub_, global_map_pub_;
-    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr graph_pub_;
+    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr graph_nodes_pub_, graph_edges_pub_;
     rclcpp::Publisher<std_msgs::msg::Float64MultiArray>::SharedPtr stats_pub_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr save_srv_;
     std::unique_ptr<tf2_ros::TransformBroadcaster> tf_;
@@ -674,6 +742,8 @@ private:
     std::atomic<bool> running_{false};
     std::thread frontend_thread_, viz_thread_;
     nav_msgs::msg::Path path_;
+    std::mutex dense_mutex_;
+    std::vector<std::pair<int, std::shared_ptr<const std::vector<Vec3f>>>> dense_queue_;  // new keyframes -> viz thread
     std::mutex log_mutex_;
     std::vector<FrameLog> logs_;
     int last_kf_id_ = -1;

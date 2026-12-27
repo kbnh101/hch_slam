@@ -76,4 +76,8 @@ std::vector<PropagatedPose> Propagate(const NavState& start, const Vec3& gravity
 /// Pose at time t from a propagated sequence (lerp / slerp, constant-velocity extrapolation outside).
 Pose InterpolatePose(const std::vector<PropagatedPose>& seq, double t);
 
+/// LiDAR-frame points at their own times -> body frame at the end of `seq`. T_il: LiDAR -> IMU.
+std::vector<Vec3> DeskewPoints(const std::vector<Point>& points, const std::vector<PropagatedPose>& seq,
+                               const Pose& T_il);
+
 }  // namespace hch

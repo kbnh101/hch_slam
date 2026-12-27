@@ -75,6 +75,8 @@ struct FrameResult
     bool degenerate = false;
     bool gravity_factor_used = false;
     std::optional<Keyframe> keyframe;
+    /// Keyframes only: all filtered points of the scan, deskewed, body frame, not downsampled (global map).
+    std::shared_ptr<const std::vector<Vec3f>> keyframe_dense;
     std::vector<Vec3> world_points;  // deskewed, final pose, map frame
     std::vector<Correspondence> labels;
 };

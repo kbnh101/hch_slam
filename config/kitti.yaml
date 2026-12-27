@@ -13,7 +13,7 @@
     point_time_scale: 1.0       # seconds per unit of a per-point time field (1e-9 for ns)
     publish_submap_every: 10
     global_map_period: 2.0
-    global_map_voxel: 0.6
+    global_map_voxel: 0.3       # [m] the only downsample of the global map (input: all filtered points of each keyframe)
     imu_wait_timeout: 1.0
 
     # ------------------------------------------------------------------ implementations (core/factory.hpp)
@@ -100,7 +100,7 @@
     keyframe.distance: 3.0          # backend (BTC, BA window) tuned for ~3 m keyframes
     keyframe.angle_deg: 11.5
     keyframe.time: 10.0
-    keyframe.cloud_voxel: 0.4
+    keyframe.cloud_voxel: 0.4       # BTC / BA cloud, not the global map
 
     # ------------------------------------------------------------------ backend correction -> frontend
     # The local estimate never jumps; the published map <- local transform follows the backend.

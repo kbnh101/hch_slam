@@ -70,10 +70,4 @@ bool FitRigid(const std::vector<Vec3>& src, const std::vector<Vec3>& dst, Pose& 
 /// unobservable translation, divergent step or residual too large).
 double RegisterPatches(const BtcDescriptor& src, const BtcDescriptor& dst, Pose& T);
 
-/// Right perturbation: R Exp(d.head<3>()), p + d.tail<3>().
-inline Pose PlusDelta(const Pose& T, const Vec6& d)
-{
-    return Pose(T.q * ExpQuat(d.head<3>()), T.p + d.tail<3>());
-}
-
 }  // namespace hch

@@ -38,7 +38,8 @@ struct Scan
     double t_end = 0.0;    // latest point time (= frame state time)
     std::size_t n_raw = 0;
     std::size_t n_filtered = 0;
-    std::vector<Point> points;  // downsampled, LiDAR frame
+    std::vector<Point> points;    // downsampled, LiDAR frame
+    std::vector<Point> filtered;  // every point that passed the filters (no downsampling), LiDAR frame
 };
 
 struct ImuSample
@@ -83,6 +84,12 @@ struct Pose
         return m;
     }
 };
+
+/// Right perturbation: R Exp(d.head<3>()), p + d.tail<3>().
+inline Pose PlusDelta(const Pose& T, const Vec6& d)
+{
+    return Pose(T.q * ExpQuat(d.head<3>()), T.p + d.tail<3>());
+}
 
 class ScopedTimer
 {

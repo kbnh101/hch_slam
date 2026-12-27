@@ -7,50 +7,13 @@
 #include <deque>
 #include <sstream>
 
+#include "hch_slam/factors/window_ba_factors.hpp"
+
 namespace hch
 {
 namespace
 {
 using Delta = std::array<double, 6>;
-
-Pose Shifted(const Pose& T, const double* x)
-{
-    return PlusDelta(T, Eigen::Map<const Vec6>(x));
-}
-
-/// LIO prior between two window frames: S [Log(z^-1 dR); d.p - z.p], d = (Ta+xa)^-1 (Tb+xb).
-struct RelativeDelta
-{
-    Pose a, b, z;
-    Mat6 S;
-    bool operator()(const double* xa, const double* xb, double* r) const
-    {
-        const Pose d = Shifted(a, xa).Inverse() * Shifted(b, xb);
-        Vec6 e;
-        e << LogQuat(z.q.conjugate() * d.q), d.p - z.p;
-        Eigen::Map<Vec6> out(r);
-        out = S * e;
-        return true;
-    }
-};
-
-/// Patch (p, m) of a frame against a shared plane (normal n0 + y0 u + y1 v, offset y2 from `center`).
-struct PlaneObservation
-{
-    Pose T;
-    BtcPlane patch;
-    Vec3 n0, u, v, center;
-    bool operator()(const double* x, const double* y, double* r) const
-    {
-        const Pose t = Shifted(T, x);
-        const Vec3 normal = (n0 + y[0] * u + y[1] * v).normalized();
-        const Vec3 a = t.q * patch.n;
-        r[0] = 10.0 * (normal.dot(t * patch.p - center) - y[2]);  // ~10 cm
-        r[1] = 5.0 * u.dot(a - normal);                           // ~0.2 rad
-        r[2] = 5.0 * v.dot(a - normal);
-        return true;
-    }
-};
 
 const BtcDescriptor& DescriptorOf(const WindowFrame& f)
 {
@@ -85,8 +48,7 @@ WindowResult BtcPlaneBundleAdjuster::Refine(const std::vector<WindowFrame>& fram
     {
         if (pr.a < 0 || pr.b < 0 || pr.a >= W || pr.b >= W)
             continue;
-        auto* cost = new ceres::NumericDiffCostFunction<RelativeDelta, ceres::CENTRAL, 6, 6, 6>(
-            new RelativeDelta{frames[pr.a].T, frames[pr.b].T, pr.meas, pr.sqrt_info});
+        auto* cost = new WindowOdometryFactor(frames[pr.a].T, frames[pr.b].T, pr.meas, pr.sqrt_info);
         problem.AddResidualBlock(cost, nullptr, x[pr.a].data(), x[pr.b].data());
     }
 
@@ -133,8 +95,7 @@ WindowResult BtcPlaneBundleAdjuster::Refine(const std::vector<WindowFrame>& fram
         planes.push_back({0.0, 0.0, 0.0});
         for (const auto& [i, patch] : observations)
         {
-            auto* cost = new ceres::NumericDiffCostFunction<PlaneObservation, ceres::CENTRAL, 3, 6, 3>(
-                new PlaneObservation{frames[i].T, patch, n, u, v, center});
+            auto* cost = new WindowPlaneFactor(frames[i].T, patch.p, patch.n, n, u, v, center);
             problem.AddResidualBlock(cost, new ceres::HuberLoss(1.0), x[i].data(), planes.back().data());
             ++n_obs;
         }
@@ -154,7 +115,7 @@ WindowResult BtcPlaneBundleAdjuster::Refine(const std::vector<WindowFrame>& fram
     double max_dt = 0.0, max_dr = 0.0;
     for (int k = 0; k < W; ++k)
     {
-        result.poses[k] = Shifted(frames[k].T, x[k].data());
+        result.poses[k] = PlusDelta(frames[k].T, Eigen::Map<const Vec6>(x[k].data()));
         const Pose d = frames[k].T.Inverse() * result.poses[k];
         max_dt = std::max(max_dt, d.p.norm());
         max_dr = std::max(max_dr, LogQuat(d.q).norm());
